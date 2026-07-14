@@ -1,0 +1,271 @@
+import asyncio
+import logging
+import sqlite3
+from aiogram import Bot, Dispatcher, F, html
+from aiogram.filters import CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove
+
+# НАСТРОЙКИ
+BOT_TOKEN = "YOUR_BOT_TOKEN"      # Токен твоего бота
+ADMIN_ID = 123456789              # Твой Telegram ID (числом), куда будут приходить заказы
+PRICE_PER_UNIT = 400              # Базовая цена за 1 банку
+DISCOUNT_RATE = 0.10              # Скидка 10% постоянным клиентам (0.10)
+
+# Логирование
+logging.basicConfig(level=logging.INFO)
+
+# Инициализация бота
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher()
+
+# Инициализация простейшей базы данных SQLite
+conn = sqlite3.connect("ananas_lab.db", check_same_thread=False)
+cursor = conn.cursor()
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS users (
+    user_id INTEGER PRIMARY KEY,
+    username TEXT,
+    full_name TEXT,
+    phone TEXT,
+    address TEXT,
+    orders_count INTEGER DEFAULT 0
+)
+""")
+conn.commit()
+
+# Определение состояний FSM (Машины состояний) для заказа
+class OrderStates(StatesGroup):
+    waiting_for_quantity = State()
+    waiting_for_name = State()
+    waiting_for_phone = State()
+    waiting_for_address = State()
+
+# --- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ДЛЯ БД ---
+def get_user(user_id):
+    cursor.execute("SELECT orders_count, full_name, phone, address FROM users WHERE user_id = ?", (user_id,))
+    return cursor.fetchone()
+
+def create_or_update_user(user_id, username, full_name, phone, address):
+    user = get_user(user_id)
+    if user is None:
+        cursor.execute(
+            "INSERT INTO users (user_id, username, full_name, phone, address, orders_count) VALUES (?, ?, ?, ?, ?, 1)",
+            (user_id, username, full_name, phone, address)
+        )
+    else:
+        cursor.execute(
+            "UPDATE users SET full_name = ?, phone = ?, address = ?, orders_count = orders_count + 1 WHERE user_id = ?",
+            (full_name, phone, address, user_id)
+        )
+    conn.commit()
+
+# --- ХЕНДЛЕРЫ ---
+
+# Команда /start
+@dp.message(CommandStart())
+async def cmd_start(message: Message):
+    user_id = message.from_user.id
+    user_data = get_user(user_id)
+    
+    # Кнопка «Сделать заказ»
+    kb = ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="🍍 Заказать ананасы!")]],
+        resize_keyboard=True
+    )
+    
+    if user_data and user_data[0] > 0:
+        orders_count = user_data[0]
+        await message.answer(
+            f"Рады видеть тебя снова в @Ananas_Lab! 😍\n\n"
+            f"Ты заказывал у нас уже {orders_count} раз(а). "
+            f"Как нашему постоянному клиенту, тебе доступна **скидка {int(DISCOUNT_RATE * 100)}%** на этот заказ!\n\n"
+            f"Жми кнопку ниже, чтобы оформить новый заказ:",
+            reply_markup=kb,
+            parse_mode="Markdown"
+        )
+    else:
+        await message.answer(
+            "Привет! Добро пожаловать в @Ananas_Lab! 🍍✨\n"
+            "Здесь ты можешь заказать сочные ананасы в банках.\n\n"
+            "Жми кнопку ниже, чтобы сделать свой первый заказ:",
+            reply_markup=kb
+        )
+
+# Начало оформления заказа
+@dp.message(F.text == "🍍 Заказать ананасы!")
+async def start_order(message: Message, state: FSMContext):
+    await state.set_state(OrderStates.waiting_for_quantity)
+    
+    # Клавиатура с выбором количества
+    kb = ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="1"), KeyboardButton(text="2"), KeyboardButton(text="3")],
+            [KeyboardButton(text="4"), KeyboardButton(text="5"), KeyboardButton(text="Другое количество")]
+        ],
+        resize_keyboard=True
+    )
+    
+    await message.answer(
+        "Сколько баночек ананасов ты хочешь заказать?\n"
+        "*(Напоминаем: доставка нескольких банок за раз выходит намного выгоднее!)*",
+        reply_markup=kb,
+        parse_mode="Markdown"
+    )
+
+# Получение количества
+@dp.message(OrderStates.waiting_for_quantity)
+async def process_quantity(message: Message, state: FSMContext):
+    if message.text == "Другое количество":
+        await message.answer("Введи нужное число цифрами (например, 10):", reply_markup=ReplyKeyboardRemove())
+        return
+
+    try:
+        quantity = int(message.text)
+        if quantity <= 0:
+            await message.answer("Введи, пожалуйста, число больше нуля.")
+            return
+    except ValueError:
+        await message.answer("Пожалуйста, введи количество числом.")
+        return
+
+    await state.update_data(quantity=quantity)
+    
+    # Проверяем, есть ли уже данные клиента в БД, чтобы не заставлять писать заново
+    user_data = get_user(message.from_user.id)
+    if user_data and user_data[1]: # Если имя уже есть в БД
+        saved_name, saved_phone, saved_address = user_data[1], user_data[2], user_data[3]
+        await state.update_data(name=saved_name, phone=saved_phone, address=saved_address)
+        
+        # Предлагаем использовать старые данные
+        kb = ReplyKeyboardMarkup(
+            keyboard=[
+                [KeyboardButton(text="Да, всё верно")],
+                [KeyboardButton(text="Нет, изменить данные")]
+            ],
+            resize_keyboard=True
+        )
+        await message.answer(
+            f"Использовать твои прошлые данные для доставки?\n\n"
+            f"👤 **Получатель:** {saved_name}\n"
+            f"📞 **Телефон:** {saved_phone}\n"
+            f"📍 **Пункт 5Post:** {saved_address}",
+            reply_markup=kb,
+            parse_mode="Markdown"
+        )
+        # Перескакиваем сразу на подтверждение, но в FSM сохраняем ветку
+        await state.set_state(OrderStates.waiting_for_address) # формально переводим в конец
+    else:
+        await state.set_state(OrderStates.waiting_for_name)
+        await message.answer("Напиши ФИО получателя посылки:", reply_markup=ReplyKeyboardRemove())
+
+# Кнопка согласия со старыми данными или ручной ввод
+@dp.message(OrderStates.waiting_for_address, F.text.in_({"Да, всё верно", "Нет, изменить данные"}))
+async def process_saved_data_choice(message: Message, state: FSMContext):
+    if message.text == "Да, всё верно":
+        data = await state.get_data()
+        await finalize_order(message, state, data)
+    else:
+        await state.set_state(OrderStates.waiting_for_name)
+        await message.answer("Хорошо, давай обновим. Напиши ФИО получателя:", reply_markup=ReplyKeyboardRemove())
+
+# Получение ФИО
+@dp.message(OrderStates.waiting_for_name)
+async def process_name(message: Message, state: FSMContext):
+    await state.update_data(name=message.text)
+    await state.set_state(OrderStates.waiting_for_phone)
+    
+    # Кнопка быстрой отправки контакта
+    kb = ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="📞 Поделиться контактом", request_contact=True)]],
+        resize_keyboard=True
+    )
+    await message.answer("Напиши номер телефона для связи (или нажми кнопку ниже):", reply_markup=kb)
+
+# Получение телефона
+@dp.message(OrderStates.waiting_for_phone)
+async def process_phone(message: Message, state: FSMContext):
+    if message.contact:
+        phone = message.contact.phone_number
+    else:
+        phone = message.text
+        
+    await state.update_data(phone=phone)
+    await state.set_state(OrderStates.waiting_for_address)
+    await message.answer(
+        "Напиши адрес магазина «Пятёрочка» или номер постамата 5Post, куда нужно доставить заказ:",
+        reply_markup=ReplyKeyboardRemove()
+    )
+
+# Получение адреса и завершение (для новых пользователей)
+@dp.message(OrderStates.waiting_for_address)
+async def process_address(message: Message, state: FSMContext):
+    await state.update_data(address=message.text)
+    data = await state.get_data()
+    await finalize_order(message, state, data)
+
+# Функция расчета цены и отправки заявок
+async def finalize_order(message: Message, state: FSMContext, data: dict):
+    user_id = message.from_user.id
+    username = f"@{message.from_user.username}" if message.from_user.username else "Нет юзернейма"
+    
+    quantity = data['quantity']
+    name = data['name']
+    phone = data['phone']
+    address = data['address']
+    
+    # Считаем стоимость
+    user_db_info = get_user(user_id)
+    is_regular = user_db_info is not None and user_db_info[0] > 0
+    
+    price_per_item = PRICE_PER_UNIT
+    discount_text = ""
+    
+    if is_regular:
+        price_per_item = int(PRICE_PER_UNIT * (1 - DISCOUNT_RATE))
+        discount_text = f" (С учетом скидки постоянного клиента {int(DISCOUNT_RATE * 100)}%!)"
+        
+    total_price = quantity * price_per_item
+    
+    # Сохраняем/обновляем клиента в БД
+    create_or_update_user(user_id, username, name, phone, address)
+    
+    # Сбрасываем состояние FSM
+    await state.clear()
+    
+    # Сообщение клиенту
+    await message.answer(
+        f"🎉 **Заказ успешно оформлен!**\n\n"
+        f"📦 **Количество:** {quantity} шт.\n"
+        f"💵 **Итого к оплате:** {total_price} руб.{discount_text}\n\n"
+        f"Мы свяжемся с тобой в ближайшее время для подтверждения оплаты и отправки! Спасибо! ❤️",
+        parse_mode="Markdown",
+        reply_markup=ReplyKeyboardMarkup(
+            keyboard=[[KeyboardButton(text="🍍 Заказать ананасы!")]],
+            resize_keyboard=True
+        )
+    )
+    
+    # Сообщение админу (тебе)
+    admin_text = (
+        f"🔔 **НОВЫЙ ЗАКАЗ @Ananas_Lab!**\n\n"
+        f"👤 **Покупатель:** {html.quote(name)} ({username})\n"
+        f"🆔 **ID:** {user_id}\n"
+        f"📞 **Телефон:** {html.quote(phone)}\n"
+        f"📍 **Адрес 5Post:** {html.quote(address)}\n\n"
+        f"🛍 **Что заказано:** {quantity} шт.\n"
+        f"💰 **Сумма к оплате:** {total_price} руб. {'(Постоянник! Скидка учтена)' if is_regular else '(Новый клиент)'}\n"
+    )
+    
+    try:
+        await bot.send_message(chat_id=ADMIN_ID, text=admin_text, parse_mode="HTML")
+    except Exception as e:
+        logging.error(f"Не удалось отправить уведомление админу: {e}")
+
+# Запуск бота
+async def main():
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
